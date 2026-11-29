@@ -22,6 +22,59 @@ const PortfolioContext = createContext<PortfolioContextType | undefined>(
   undefined
 );
 
+const CACHE_TTL = 24 * 60 * 60 * 1000; // 24 hours
+const LOADING_OVERVIEW = "TG9hZGluZy4uLg==";
+
+interface CacheEntry<T> {
+  data: T;
+  timestamp: number;
+}
+
+function getCachedEntry<T>(key: string): { data: T | null; isFresh: boolean } {
+  if (typeof window === "undefined") return { data: null, isFresh: false };
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return { data: null, isFresh: false };
+    const parsed = JSON.parse(raw) as CacheEntry<T>;
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      "data" in parsed &&
+      typeof parsed.timestamp === "number"
+    ) {
+      return {
+        data: parsed.data,
+        isFresh: Date.now() - parsed.timestamp < CACHE_TTL,
+      };
+    }
+    return { data: null, isFresh: false };
+  } catch {
+    return { data: null, isFresh: false };
+  }
+}
+
+function setCachedEntry<T>(key: string, data: T): void {
+  if (typeof window === "undefined") return;
+  try {
+    const entry: CacheEntry<T> = { data, timestamp: Date.now() };
+    localStorage.setItem(key, JSON.stringify(entry));
+  } catch {}
+}
+
+async function fetchPaginatedGitHubList<T>(
+  buildUrl: (page: number) => string,
+  maxPages = 3
+): Promise<T[]> {
+  const results: T[] = [];
+  for (let page = 1; page <= maxPages; page++) {
+    const res = await axiosInstance.get(buildUrl(page));
+    const items = Array.isArray(res?.data) ? (res.data as T[]) : [];
+    results.push(...items);
+    if (items.length < 100) break;
+  }
+  return results;
+}
+
 export function PortfolioProvider({ children }: { children: ReactNode }) {
   const username = "wapborhan";
   const pathname = usePathname();
@@ -30,64 +83,12 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
   const [isPageLoading, setIsPageLoading] = useState(true);
   const prevRoute = useRef<string>("");
 
-  const [overview, setOverview] = useState<string>(() => {
-    if (typeof window === "undefined") return "TG9hZGluZy4uLg==";
-    try {
-      return sessionStorage.getItem("wapborhan_overview") || "TG9hZGluZy4uLg==";
-    } catch {
-      return "TG9hZGluZy4uLg==";
-    }
-  });
-
-  const [profile, setProfile] = useState<Profile>(() => {
-    if (typeof window === "undefined") return {};
-    try {
-      const stored = sessionStorage.getItem("wapborhan_profile");
-      return stored ? JSON.parse(stored) : {};
-    } catch {
-      return {};
-    }
-  });
-
-  const [repos, setRepos] = useState<Repo[] | null>(() => {
-    if (typeof window === "undefined") return null;
-    try {
-      const stored = sessionStorage.getItem("wapborhan_repos");
-      return stored ? JSON.parse(stored) : null;
-    } catch {
-      return null;
-    }
-  });
-
-  const [followers, setFollowers] = useState<Follower[] | null>(() => {
-    if (typeof window === "undefined") return null;
-    try {
-      const stored = sessionStorage.getItem("wapborhan_followers");
-      return stored ? JSON.parse(stored) : null;
-    } catch {
-      return null;
-    }
-  });
-
-  const [following, setFollowing] = useState<Follower[] | null>(() => {
-    if (typeof window === "undefined") return null;
-    try {
-      const stored = sessionStorage.getItem("wapborhan_following");
-      return stored ? JSON.parse(stored) : null;
-    } catch {
-      return null;
-    }
-  });
-
-  const [starred, setStarred] = useState<StarredItem[] | null>(() => {
-    if (typeof window === "undefined") return null;
-    try {
-      const stored = sessionStorage.getItem("wapborhan_starred");
-      return stored ? JSON.parse(stored) : null;
-    } catch {
-      return null;
-    }
-  });
+  const [overview, setOverview] = useState<string>(LOADING_OVERVIEW);
+  const [profile, setProfile] = useState<Profile>({});
+  const [repos, setRepos] = useState<Repo[] | null>(null);
+  const [followers, setFollowers] = useState<Follower[] | null>(null);
+  const [following, setFollowing] = useState<Follower[] | null>(null);
+  const [starred, setStarred] = useState<StarredItem[] | null>(null);
 
   // Preloader on initial mount
   useEffect(() => {
@@ -111,128 +112,122 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
     prevRoute.current = currentRoute;
   }, [pathname, searchParams]);
 
-  // Data fetching
+  // Load from localStorage and fetch once when cache is missing or expired
   useEffect(() => {
     // 1. Overview Data
-    axiosInstance
-      .get(`/repos/${username}/${username}/contents/README.md`)
-      .then((res) => {
-        const content = res?.data?.content || "";
-        setOverview(content);
-        try {
-          sessionStorage.setItem("wapborhan_overview", content);
-        } catch {}
-      })
-      .catch(() => {
-        setOverview((prev) => (prev && prev !== "TG9hZGluZy4uLg==" ? prev : ""));
-      });
+    const cachedOverview = getCachedEntry<string>("wapborhan_overview");
+    if (cachedOverview.data && cachedOverview.data !== LOADING_OVERVIEW) {
+      setOverview(cachedOverview.data);
+    }
+    if (!cachedOverview.isFresh || !cachedOverview.data) {
+      axiosInstance
+        .get(`/repos/${username}/${username}/contents/README.md`)
+        .then((res) => {
+          const content = res?.data?.content || "";
+          if (content) {
+            setOverview(content);
+            setCachedEntry("wapborhan_overview", content);
+          } else {
+            setOverview((prev) => (prev && prev !== LOADING_OVERVIEW ? prev : ""));
+          }
+        })
+        .catch(() => {
+          setOverview((prev) => (prev && prev !== LOADING_OVERVIEW ? prev : ""));
+        });
+    }
 
     // 2. Profile Data
-    axiosInstance
-      .get(`/users/${username}`)
-      .then((res) => {
-        const data = res?.data || {};
-        setProfile(data);
-        try {
-          sessionStorage.setItem("wapborhan_profile", JSON.stringify(data));
-        } catch {}
-      })
-      .catch(() => {
-        setProfile((prev) => prev || {});
-      });
+    const cachedProfile = getCachedEntry<Profile>("wapborhan_profile");
+    if (cachedProfile.data && cachedProfile.data.login) {
+      setProfile(cachedProfile.data);
+    }
+    if (!cachedProfile.isFresh || !cachedProfile.data?.login) {
+      axiosInstance
+        .get(`/users/${username}`)
+        .then((res) => {
+          const data = res?.data;
+          if (data && data.login) {
+            setProfile(data);
+            setCachedEntry("wapborhan_profile", data);
+          }
+        })
+        .catch(() => {
+          setProfile((prev) => prev || {});
+        });
+    }
 
-    // 3. Repos Data (3 pages merged)
-    const getRepos = async () => {
-      try {
-        const [res1, res2, res3] = await Promise.all([
-          axiosInstance
-            .get(`/users/${username}/repos?page=1&per_page=100&sort=created&type=owner`)
-            .catch(() => ({ data: [] })),
-          axiosInstance
-            .get(`/users/${username}/repos?page=2&per_page=100&sort=created&type=owner`)
-            .catch(() => ({ data: [] })),
-          axiosInstance
-            .get(`/users/${username}/repos?page=3&per_page=100&sort=created&type=owner`)
-            .catch(() => ({ data: [] })),
-        ]);
-
-        const allRepos: Repo[] = [
-          ...(Array.isArray(res1?.data) ? res1.data : []),
-          ...(Array.isArray(res2?.data) ? res2.data : []),
-          ...(Array.isArray(res3?.data) ? res3.data : []),
-        ];
-
-        setRepos(allRepos);
-        try {
-          sessionStorage.setItem("wapborhan_repos", JSON.stringify(allRepos));
-        } catch {}
-      } catch {
-        setRepos((prev) => (prev !== null ? prev : []));
-      }
-    };
-    getRepos();
+    // 3. Repos Data (paginated up to 3 pages)
+    const cachedRepos = getCachedEntry<Repo[]>("wapborhan_repos");
+    if (Array.isArray(cachedRepos.data)) {
+      setRepos(cachedRepos.data);
+    }
+    if (!cachedRepos.isFresh || !Array.isArray(cachedRepos.data)) {
+      fetchPaginatedGitHubList<Repo>(
+        (page) =>
+          `/users/${username}/repos?page=${page}&per_page=100&sort=created&type=owner`
+      )
+        .then((allRepos) => {
+          setRepos(allRepos);
+          setCachedEntry("wapborhan_repos", allRepos);
+        })
+        .catch(() => {
+          setRepos((prev) => (prev !== null ? prev : []));
+        });
+    }
 
     // 4. Followers Data
-    axiosInstance
-      .get(`/users/${username}/followers?page=1&per_page=100`)
-      .then((res) => {
-        const data = Array.isArray(res?.data) ? res.data : [];
-        setFollowers(data);
-        try {
-          sessionStorage.setItem("wapborhan_followers", JSON.stringify(data));
-        } catch {}
-      })
-      .catch(() => {
-        setFollowers((prev) => (prev !== null ? prev : []));
-      });
+    const cachedFollowers = getCachedEntry<Follower[]>("wapborhan_followers");
+    if (Array.isArray(cachedFollowers.data)) {
+      setFollowers(cachedFollowers.data);
+    }
+    if (!cachedFollowers.isFresh || !Array.isArray(cachedFollowers.data)) {
+      axiosInstance
+        .get(`/users/${username}/followers?page=1&per_page=100`)
+        .then((res) => {
+          const data = Array.isArray(res?.data) ? res.data : [];
+          setFollowers(data);
+          setCachedEntry("wapborhan_followers", data);
+        })
+        .catch(() => {
+          setFollowers((prev) => (prev !== null ? prev : []));
+        });
+    }
 
     // 5. Following Data
-    axiosInstance
-      .get(`/users/${username}/following?page=1&per_page=100`)
-      .then((res) => {
-        const data = Array.isArray(res?.data) ? res.data : [];
-        setFollowing(data);
-        try {
-          sessionStorage.setItem("wapborhan_following", JSON.stringify(data));
-        } catch {}
-      })
-      .catch(() => {
-        setFollowing((prev) => (prev !== null ? prev : []));
-      });
+    const cachedFollowing = getCachedEntry<Follower[]>("wapborhan_following");
+    if (Array.isArray(cachedFollowing.data)) {
+      setFollowing(cachedFollowing.data);
+    }
+    if (!cachedFollowing.isFresh || !Array.isArray(cachedFollowing.data)) {
+      axiosInstance
+        .get(`/users/${username}/following?page=1&per_page=100`)
+        .then((res) => {
+          const data = Array.isArray(res?.data) ? res.data : [];
+          setFollowing(data);
+          setCachedEntry("wapborhan_following", data);
+        })
+        .catch(() => {
+          setFollowing((prev) => (prev !== null ? prev : []));
+        });
+    }
 
-    // 6. Starred Data (3 pages merged)
-    const getStarred = async () => {
-      try {
-        const [res1, res2, res3] = await Promise.all([
-          axiosInstance
-            .get(`/users/${username}/starred?page=1&per_page=100`)
-            .catch(() => ({ data: [] })),
-          axiosInstance
-            .get(`/users/${username}/starred?page=2&per_page=100`)
-            .catch(() => ({ data: [] })),
-          axiosInstance
-            .get(`/users/${username}/starred?page=3&per_page=100`)
-            .catch(() => ({ data: [] })),
-        ]);
-
-        const allStarred: StarredItem[] = [
-          ...(Array.isArray(res1?.data) ? res1.data : []),
-          ...(Array.isArray(res2?.data) ? res2.data : []),
-          ...(Array.isArray(res3?.data) ? res3.data : []),
-        ];
-
-        setStarred(allStarred);
-        try {
-          sessionStorage.setItem(
-            "wapborhan_starred",
-            JSON.stringify(allStarred)
-          );
-        } catch {}
-      } catch {
-        setStarred((prev) => (prev !== null ? prev : []));
-      }
-    };
-    getStarred();
+    // 6. Starred Data (paginated up to 3 pages)
+    const cachedStarred = getCachedEntry<StarredItem[]>("wapborhan_starred");
+    if (Array.isArray(cachedStarred.data)) {
+      setStarred(cachedStarred.data);
+    }
+    if (!cachedStarred.isFresh || !Array.isArray(cachedStarred.data)) {
+      fetchPaginatedGitHubList<StarredItem>(
+        (page) => `/users/${username}/starred?page=${page}&per_page=100`
+      )
+        .then((allStarred) => {
+          setStarred(allStarred);
+          setCachedEntry("wapborhan_starred", allStarred);
+        })
+        .catch(() => {
+          setStarred((prev) => (prev !== null ? prev : []));
+        });
+    }
   }, [username]);
 
   return (
